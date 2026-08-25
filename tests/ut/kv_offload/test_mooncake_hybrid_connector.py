@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import
     MAX_REQUESTS_PER_PEER_HANDLER,
     KVCacheRecvingThread,
     MooncakeConnectorScheduler,
+    _summarize_iov_lengths,
 )
 
 
@@ -40,6 +41,14 @@ class MockRequest:
         self.kv_transfer_params = kv_transfer_params
         self.status = status
         self.output_token_ids = [101]
+
+
+class TestIovLengthStats(unittest.TestCase):
+    def test_empty_lengths(self):
+        self.assertEqual(_summarize_iov_lengths([]), (0, 0, 0, 0.0, 0))
+
+    def test_heterogeneous_lengths(self):
+        self.assertEqual(_summarize_iov_lengths([4096, 8192, 4096]), (3, 16384, 4096, 16384 / 3, 8192))
 
 
 class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):

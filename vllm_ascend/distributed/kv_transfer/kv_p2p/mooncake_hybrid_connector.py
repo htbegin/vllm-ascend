@@ -74,6 +74,21 @@ DONE_RECVING_MSG = b"done_recving_msg"
 MAX_REQUESTS_PER_PEER_HANDLER = 5
 
 
+def _summarize_iov_lengths(lengths: list[int]) -> tuple[int, int, int, float, int]:
+    iov_count = len(lengths)
+    if iov_count == 0:
+        return 0, 0, 0, 0.0, 0
+
+    total_bytes = sum(lengths)
+    return (
+        iov_count,
+        total_bytes,
+        min(lengths),
+        total_bytes / iov_count,
+        max(lengths),
+    )
+
+
 class RemotePortInfo(TypedDict):
     num: int
     host: str
@@ -710,13 +725,20 @@ class KVCacheRecvingThread(threading.Thread):
 
         req_end_time = time.perf_counter()
         req_transfer_elapsed = (req_end_time - req_start_time) * 1000
+        iov_count, total_bytes, min_iov_bytes, avg_iov_bytes, max_iov_bytes = _summarize_iov_lengths(length_list)
         logger.info(
-            "KV cache transfer for request %s took %.2f ms. local_ip %s local_device_id %s remote_session_id %s",
+            "KV cache transfer for request %s took %.2f ms. local_ip %s local_device_id %s remote_session_id %s "
+            "iov_count=%d total_bytes=%d min_iov_bytes=%d avg_iov_bytes=%.2f max_iov_bytes=%d",
             remote_request_id,
             req_transfer_elapsed,
             get_ip(),
             self.tp_rank,
             session_id,
+            iov_count,
+            total_bytes,
+            min_iov_bytes,
+            avg_iov_bytes,
+            max_iov_bytes,
         )
 
     def _transfer_kv_cache(self, req_meta: dict[str, Any]):
@@ -810,9 +832,11 @@ class KVCacheRecvingThread(threading.Thread):
 
         req_end_time = time.perf_counter()
         req_transfer_elapsed = (req_end_time - req_start_time) * 1000
+        iov_count, total_bytes, min_iov_bytes, avg_iov_bytes, max_iov_bytes = _summarize_iov_lengths(length_list)
         logger.info(
             "KV cache transfer for request %s took %.2f ms (%d groups,"
-            " %d blocks). local_ip %s local_device_id %s remote_session_id %s",
+            " %d blocks). local_ip %s local_device_id %s remote_session_id %s "
+            "iov_count=%d total_bytes=%d min_iov_bytes=%d avg_iov_bytes=%.2f max_iov_bytes=%d",
             remote_request_id,
             req_transfer_elapsed,
             num_transfer_groups,
@@ -820,6 +844,11 @@ class KVCacheRecvingThread(threading.Thread):
             get_ip(),
             self.tp_rank,
             session_id,
+            iov_count,
+            total_bytes,
+            min_iov_bytes,
+            avg_iov_bytes,
+            max_iov_bytes,
         )
 
         # Determine if the current position is the offset position at the end of
