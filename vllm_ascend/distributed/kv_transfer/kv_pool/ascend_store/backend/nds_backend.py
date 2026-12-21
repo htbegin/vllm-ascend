@@ -14,7 +14,7 @@
 # limitations under the License.
 #
 
-"""Local NVMe KV storage using XDS NPU Direct Storage."""
+"""Local NVMe KV storage with the NDS file layout."""
 
 import errno
 import hashlib
@@ -24,6 +24,7 @@ import os
 import resource
 import threading
 import uuid
+from abc import abstractmethod
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any
@@ -55,7 +56,7 @@ class NdsConfig:
     def from_extra_config(cls, config):
         config = config or {}
         if config.get("use_layerwise"):
-            raise ValueError("NDS requires use_layerwise=False")
+            raise ValueError("Local file backends require use_layerwise=False")
         directory = config.get("nds_storage_dir")
         if not isinstance(directory, str) or not directory.strip():
             raise ValueError("nds_storage_dir must be a non-empty path")
@@ -117,12 +118,11 @@ class _NdsSchedulerClient:
         pass
 
 
-class NdsBackend(Backend):
-    """Publish immutable files shared by all local ranks in one cache namespace."""
+class NdsFileBackend(Backend):
+    """Common on-disk format and file lifecycle for direct and host-staged transfers."""
 
-    # The XDS library has one registration table and device fd per process.
     _lock = threading.Lock()
-    _users = 0
+    _max_io_bytes = _MAX_IO_BYTES
 
     def __init__(self, parallel_config, lazy_init=False, extra_config=None):
         self.config = config = NdsConfig.from_extra_config(extra_config)
@@ -133,13 +133,6 @@ class NdsBackend(Backend):
             os.makedirs(os.path.join(self.storage_dir, f"{shard:02x}"), exist_ok=True)
         self._active = False
 
-        try:
-            import nds
-        except ImportError as exc:
-            raise ImportError("Install the XDS nds binding with pip install -e /path/to/xds/file_p2p") from exc
-        if not hasattr(nds, "io_batch_rw"):
-            raise ImportError("Rebuild the XDS nds binding with io_batch_rw support")
-        self._nds = nds
         self.device_id = torch.npu.current_device()
         tp = parallel_config.tensor_parallel_size
         pp = parallel_config.pipeline_parallel_size
@@ -159,22 +152,46 @@ class NdsBackend(Backend):
         self.fs_dio_align = max(PAGE_SIZE, os.statvfs(self.storage_dir).f_bsize)
         self._local = threading.local()
         self._threads: list[_ThreadIO] = []
-        self._ranges: list[tuple[int, int]] = []
-        self._pad = None
-        with self._lock:
-            if not NdsBackend._users:
-                _check("init", nds.init())
-            NdsBackend._users += 1
-            self._active = True
+        self._initialize(extra_config or {})
+
+    @abstractmethod
+    def _initialize(self, extra_config):
+        """Initialize the worker transport and mark it active."""
+
+    @abstractmethod
+    def _new_context(self):
+        """Create one queue per submitting thread."""
+
+    @abstractmethod
+    def _destroy(self, io):
+        """Drain pending transfers before releasing the queue."""
+
+    @abstractmethod
+    def _transfer_payload(self, ctx, fds, addrs, sizes, write):
+        """Return a byte count or negative errno for each file."""
+
+    def _submit(self, io: _ThreadIO, items: list[_Transfer], write: bool) -> list[int]:
         try:
-            fd = os.open(self.storage_dir, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                _check("register_fs", nds.register_fs([fd]))
-            finally:
-                os.close(fd)
+            results = self._transfer_payload(
+                io.ctx,
+                [item.fd for item in items],
+                [item.addrs for item in items],
+                [item.sizes for item in items],
+                write,
+            )
+            results = require_aligned_batch_results(type(self).__name__, [item.path for item in items], results)
         except Exception:
-            self.close()
+            self._destroy(io)
             raise
+        if -errno.ETIMEDOUT in results:
+            self._destroy(io)
+        return results
+
+    def _unregister(self):
+        pass
+
+    def _release(self):
+        pass
 
     @classmethod
     def create_scheduler_client(cls, parallel_config) -> _NdsSchedulerClient:
@@ -183,25 +200,6 @@ class NdsBackend(Backend):
     def set_device(self):
         if self._active:
             torch.npu.set_device(self.device_id)
-
-    def register_buffer(self, ptrs: list[int], lengths: list[int]) -> None:
-        """Register cache storage and padding for the worker lifetime."""
-        if not self._active:
-            raise RuntimeError("NDS data plane is inactive")
-        _validate_vectors(ptrs, lengths)
-        if self._pad is not None:
-            raise RuntimeError("NDS buffers already registered")
-        ranges = sorted(zip(ptrs, lengths))
-        if len(ranges) + 1 > _MAX_RANGES or any(a + n > b for (a, n), (b, _) in zip(ranges, ranges[1:])):
-            raise ValueError("too many or overlapping NDS memory ranges")
-        # Keep the zero page separate from concurrent read destinations.
-        pad = torch.zeros((self.max_open_fds + 1) * PAGE_SIZE, dtype=torch.uint8, device=f"npu:{self.device_id}")
-        torch.npu.current_stream().synchronize()
-        if self.config.use_registered_mem:
-            ranges.append((pad.data_ptr(), pad.numel()))
-            _check("register_mem", self._nds.register_mem(ranges))
-            self._ranges = ranges
-        self._pad = pad
 
     def _key_to_path(self, key):
         digest = hashlib.sha256(key.encode()).hexdigest()
@@ -217,40 +215,12 @@ class NdsBackend(Backend):
             with self._lock:
                 self._threads.append(io)
         if io.ctx is None:
-            ctx = self._nds.io_new_ctx(self.config.io_depth)
-            if isinstance(ctx, int) and ctx < 0:
-                _check("io_new_ctx", ctx)
-            io.ctx = ctx
+            io.ctx = self._new_context()
         return io
 
-    def _destroy(self, io):
-        if io.ctx is not None:
-            ctx, io.ctx = io.ctx, None
-            _check("io_destroy_ctx", self._nds.io_destroy_ctx(ctx))
-
-    def _submit(self, io: _ThreadIO, items: list[_Transfer], write: bool) -> list[int]:
-        nds = self._nds
-        config = self.config
-        try:
-            results = nds.io_batch_rw(
-                io.ctx,
-                nds.NDS_IO_OP_PWRITE if write else nds.NDS_IO_OP_PREAD,
-                [item.fd for item in items],
-                [0] * len(items),
-                [item.addrs for item in items],
-                [item.sizes for item in items],
-                rw_flags=nds.NDS_IO_F_REGISTERED_MEM if config.use_registered_mem else 0,
-                io_depth=config.io_depth,
-                completion_batch=config.completion_batch,
-                timeout_sec=config.io_timeout_sec,
-            )
-            results = require_aligned_batch_results("nds.io_batch_rw", [item.path for item in items], results)
-        except Exception:
-            self._destroy(io)
-            raise
-        if -errno.ETIMEDOUT in results:
-            self._destroy(io)
-        return results
+    @abstractmethod
+    def _pad_vectors(self, addrs, sizes, padding, write, slot):
+        """Account for padding on the device or in host memory."""
 
     def _open(self, index, key, addrs, sizes, write, slot) -> _Transfer | None:
         path = self._key_to_path(key)
@@ -259,12 +229,10 @@ class NdsBackend(Backend):
         _validate_vectors(addrs, sizes)
         payload = sum(sizes)
         offset = tail_offset(payload)
-        if offset > _MAX_IO_BYTES or offset % self.fs_dio_align:
-            raise ValueError("unsupported NDS payload length")
+        if offset > self._max_io_bytes or offset % self.fs_dio_align:
+            raise ValueError(f"unsupported KV payload length {offset}, limit {self._max_io_bytes}")
         if offset > payload:
-            pad_addr = self._pad.data_ptr() + (0 if write else slot + 1) * PAGE_SIZE
-            addrs = [*addrs, pad_addr]
-            sizes = [*sizes, offset - payload]
+            addrs, sizes = self._pad_vectors(addrs, sizes, offset - payload, write, slot)
         if len(addrs) > _MAX_IOV:
             raise ValueError("too many NDS vectors")
         item = _Transfer(index, path, addrs, sizes, offset)
@@ -293,7 +261,7 @@ class NdsBackend(Backend):
 
     def _transfer(self, keys, addrs, sizes, *, write):
         if not self._active or len(keys) != len(addrs) or len(keys) != len(sizes):
-            raise ValueError("invalid NDS batch or inactive backend")
+            raise ValueError("invalid file batch or inactive backend")
         codes = [0] * len(keys)
         for start in range(0, len(keys), self.max_open_fds):
             items = []
@@ -304,7 +272,7 @@ class NdsBackend(Backend):
                         if item is not None:
                             items.append(item)
                     except (OSError, ValueError) as exc:
-                        logger.warning("NDS open failed for %s: %s", keys[i], exc)
+                        logger.warning("KV file open failed for %s: %s", keys[i], exc)
                         codes[i] = -(getattr(exc, "errno", None) or errno.EINVAL)
                 if not items:
                     continue
@@ -312,25 +280,25 @@ class NdsBackend(Backend):
                 for item, result in zip(items, self._submit(io, items, write)):
                     i = item.index
                     if result != item.offset:
-                        logger.warning("NDS transfer for %s returned %d, expected %d", keys[i], result, item.offset)
+                        logger.warning("KV file transfer for %s returned %d, expected %d", keys[i], result, item.offset)
                         codes[i] = result if result < 0 else -errno.EIO
                         continue
                     try:
                         self._finish(item, io.page, keys[i], sizes[i])
                     except (OSError, ValueError) as exc:
-                        logger.warning("NDS metadata failed for %s: %s", keys[i], exc)
+                        logger.warning("KV file metadata failed for %s: %s", keys[i], exc)
                         codes[i] = -(getattr(exc, "errno", None) or errno.EIO)
             finally:
                 for item in items:
                     try:
                         item.close()
                     except OSError:
-                        logger.exception("NDS close failed for %s", item.path)
+                        logger.exception("KV file close failed for %s", item.path)
                     if item.temp:
                         try:
                             os.unlink(item.temp)
                         except OSError:
-                            logger.exception("NDS cleanup failed for %s", item.temp)
+                            logger.exception("KV file cleanup failed for %s", item.temp)
         return codes
 
     def put(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> bool:
@@ -338,7 +306,7 @@ class NdsBackend(Backend):
         try:
             return not any(self._transfer(keys, addrs, sizes, write=True))
         except Exception:
-            logger.exception("NDS write batch failed")
+            logger.exception("KV file write batch failed")
             return False
 
     def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> list[int] | None:
@@ -346,20 +314,8 @@ class NdsBackend(Backend):
         try:
             return self._transfer(keys, addrs, sizes, write=False)
         except Exception:
-            logger.exception("NDS read batch failed")
+            logger.exception("KV file read batch failed")
             return None
-
-    def _unregister(self):
-        if self._ranges:
-            _check("unregister_mem", self._nds.unregister_mem(self._ranges))
-            self._ranges.clear()
-        self._pad = None
-
-    def _release(self):
-        with self._lock:
-            NdsBackend._users -= 1
-            if not NdsBackend._users:
-                _check("exit", self._nds.exit())
 
     def close(self) -> None:
         """Drain contexts before releasing registered memory and the process fd."""
@@ -374,3 +330,97 @@ class NdsBackend(Backend):
             cleanup.callback(self._unregister)
             for io in self._threads:
                 cleanup.callback(self._destroy, io)
+
+
+class NdsBackend(NdsFileBackend):
+    """Publish immutable files shared by all local ranks in one cache namespace."""
+
+    # The XDS library has one registration table and device fd per process.
+    _users = 0
+
+    def _initialize(self, extra_config):
+        try:
+            import nds
+        except ImportError as exc:
+            raise ImportError("Install the XDS nds binding with pip install -e /path/to/xds/file_p2p") from exc
+        if not hasattr(nds, "io_batch_rw"):
+            raise ImportError("Rebuild the XDS nds binding with io_batch_rw support")
+        self._nds = nds
+        self._ranges: list[tuple[int, int]] = []
+        self._pad = None
+        with self._lock:
+            if not NdsBackend._users:
+                _check("init", nds.init())
+            NdsBackend._users += 1
+            self._active = True
+        try:
+            fd = os.open(self.storage_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                _check("register_fs", nds.register_fs([fd]))
+            finally:
+                os.close(fd)
+        except Exception:
+            self.close()
+            raise
+
+    def register_buffer(self, ptrs: list[int], lengths: list[int]) -> None:
+        """Register cache storage and padding for the worker lifetime."""
+        if not self._active:
+            raise RuntimeError("NDS data plane is inactive")
+        _validate_vectors(ptrs, lengths)
+        if self._pad is not None:
+            raise RuntimeError("NDS buffers already registered")
+        ranges = sorted(zip(ptrs, lengths))
+        if len(ranges) + 1 > _MAX_RANGES or any(a + n > b for (a, n), (b, _) in zip(ranges, ranges[1:])):
+            raise ValueError("too many or overlapping NDS memory ranges")
+        # Keep the zero page separate from concurrent read destinations.
+        pad = torch.zeros((self.max_open_fds + 1) * PAGE_SIZE, dtype=torch.uint8, device=f"npu:{self.device_id}")
+        torch.npu.current_stream().synchronize()
+        if self.config.use_registered_mem:
+            ranges.append((pad.data_ptr(), pad.numel()))
+            _check("register_mem", self._nds.register_mem(ranges))
+            self._ranges = ranges
+        self._pad = pad
+
+    def _pad_vectors(self, addrs, sizes, padding, write, slot):
+        pad_addr = self._pad.data_ptr() + (0 if write else slot + 1) * PAGE_SIZE
+        return [*addrs, pad_addr], [*sizes, padding]
+
+    def _new_context(self):
+        ctx = self._nds.io_new_ctx(self.config.io_depth)
+        if isinstance(ctx, int) and ctx < 0:
+            _check("io_new_ctx", ctx)
+        return ctx
+
+    def _destroy(self, io):
+        if io.ctx is not None:
+            ctx, io.ctx = io.ctx, None
+            _check("io_destroy_ctx", self._nds.io_destroy_ctx(ctx))
+
+    def _transfer_payload(self, ctx, fds, addrs, sizes, write):
+        nds = self._nds
+        config = self.config
+        return nds.io_batch_rw(
+            ctx,
+            nds.NDS_IO_OP_PWRITE if write else nds.NDS_IO_OP_PREAD,
+            fds,
+            [0] * len(fds),
+            addrs,
+            sizes,
+            rw_flags=nds.NDS_IO_F_REGISTERED_MEM if config.use_registered_mem else 0,
+            io_depth=config.io_depth,
+            completion_batch=config.completion_batch,
+            timeout_sec=config.io_timeout_sec,
+        )
+
+    def _unregister(self):
+        if self._ranges:
+            _check("unregister_mem", self._nds.unregister_mem(self._ranges))
+            self._ranges.clear()
+        self._pad = None
+
+    def _release(self):
+        with self._lock:
+            NdsBackend._users -= 1
+            if not NdsBackend._users:
+                _check("exit", self._nds.exit())

@@ -30,6 +30,10 @@ backend_map: dict[str, dict[str, Any]] = {
         "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend",
         "layerwise_protocol": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend",
     },
+    "libaio": {
+        "name": "LibaioBackend",
+        "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.libaio_backend",
+    },
     "nds": {
         "name": "NdsBackend",
         "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.nds_backend",
