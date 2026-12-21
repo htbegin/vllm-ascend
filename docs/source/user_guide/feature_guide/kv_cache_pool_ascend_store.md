@@ -2,7 +2,7 @@
 
 ## Feature Introduction
 
-KV Cache Pool (Ascend Store) is a cross-node KV Cache pooling storage feature provided by vLLM-Ascend. It writes KV Cache to external storage backends (Mooncake / Memcache / Yuanrong) via `AscendStoreConnector`, and works with the PD (Prefill/Decode) disaggregation architecture to share and reuse KV Cache across multiple vLLM instances, avoiding redundant recomputation of identical prefixes.
+KV Cache Pool (Ascend Store) is a cross-node KV Cache pooling storage feature provided by vLLM-Ascend. It writes KV Cache to external storage backends (Mooncake / Memcache / Yuanrong / NDS) via `AscendStoreConnector`, and works with the PD (Prefill/Decode) disaggregation architecture to share and reuse KV Cache across multiple vLLM instances, avoiding redundant recomputation of identical prefixes.
 
 Key benefits include: memory decoupling between Prefill and Decode nodes in PD disaggregation deployments with independent scaling; cross-request/cross-node KV reuse reducing redundant Prefill computation; SSD Offload support for extended KV capacity; and transfer QoS priority control.
 
@@ -10,13 +10,14 @@ Supported since vLLM-Ascend v0.23.0 (using the latest version is recommended).
 
 ### Usage Scenarios
 
-KV Cache supports the following three external storage backends, choose the storage backend according to your workload requirements:
+Choose a storage backend for your workload.
 
 | Scenario | Selection Guidance |
 | :--- | :--- |
 | Mooncake backend | Default backend. Mooncake is Moonshot AI's open-source distributed KVCache system for LLM inference; choose it when SSD Offload for extended KV capacity or multi-tenant quota management is needed. |
 | Memcache backend | Based on MemFabric; choose it when A3 HCCS high-speed interconnect for lower transfer latency, or layer-by-layer KV transfer (`use_layerwise`), is needed. |
 | Yuanrong backend | Based on openyuanrong-datasystem (an openEuler open-source distributed foundation for integrated training and inference); choose it when multi-node deployment, Remote H2D transfer, or openEuler ecosystem integration is needed. |
+| NDS backend | Offload KV blocks directly between Ascend HBM and local NVMe storage on a single host using XDS. |
 
 ### Constraints and Limitations
 
@@ -1551,6 +1552,45 @@ Refer to the verification operations in Steps 1–5 of Configuration Examples.
 
 - Worker `-w` consumes subsequent command-line arguments. All `dscli start` options (e.g., `--timeout`) must be placed before `-w`.
 
+## Scenario 4: NDS Backend
+
+Use XDS NPU Direct Storage (NDS) for colocated prefill and decode. All workers on the host must see the same cache directory. TP, PP and DP workers can reuse published files, including MLA blocks striped across writers. Layerwise transfer is unsupported.
+
+Use a host configured for PCIe P2PDMA with the IOMMU disabled, the matching XDS `p2p_dev.ko` loaded, and worker access to `/dev/p2p_device`. Use ext4 or XFS with 4 KiB blocks on a supported local NVMe device, MD RAID0 or linear LVM volume. Install the XDS binding with `io_batch_rw` in the vLLM Python environment.
+
+```bash
+python -m pip install -e /path/to/xds/file_p2p
+vllm serve /path/to/model --kv-transfer-config '{
+  "kv_connector": "AscendStoreConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "backend": "nds",
+    "use_layerwise": false,
+    "load_async": true,
+    "lookup_rpc_port": "0",
+    "nds_storage_dir": "/mnt/nvme/vllm_kv_cache",
+    "nds_io_depth": 128,
+    "nds_completion_batch": 8,
+    "nds_io_timeout_sec": 60.0
+  }
+}'
+```
+
+Set `load_async` to `false` for synchronous reads. Use a unique lookup port per instance.
+
+| Extra configuration | Default | Meaning |
+| :--- | :--- | :--- |
+| `nds_storage_dir` | Required | Writable local cache directory shared by the ranks. |
+| `nds_io_depth` | 128 | Maximum in-flight operations per I/O thread, from 1 to 1024. |
+| `nds_completion_batch` | 8 | Minimum completions per wait, from 1 to `nds_io_depth`. The last wait uses the remaining count. |
+| `nds_io_timeout_sec` | 60.0 | Finite timeout per wait in seconds. Negative values wait indefinitely. Context teardown waits for outstanding I/O. |
+| `nds_use_registered_mem` | `true` | Register HBM ranges once. Set to `false` for per-operation mappings. |
+| `nds_verify_tail_on_get` | `false` | Read and validate the metadata CRC, key, file length and vector layout on each hit. The CRC covers metadata only. |
+
+Each HBM address and length must be a multiple of 512 bytes. The backend writes the payload at offset zero, pads it to 4 KiB and appends a 4 KiB `NDSKV001` metadata page containing the full key, writer ranks and vector geometry. Files are created on demand under `.tmp` and published by atomic rename to `<first two hex digits>/<SHA-256 of key>.nds`. The scheduler sends lookup requests to the rank-zero worker, which checks for published files.
+
+Use a trusted, dedicated directory for each model revision, dtype and parallel layout. The normal read path skips metadata verification. Monitor free space and remove stale files while workers are stopped. NDS does not evict files automatically.
+
 ## Reference
 
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
@@ -1560,7 +1600,7 @@ Refer to the verification operations in Steps 1–5 of Configuration Examples.
 | `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeekV4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
 | `lookup_rpc_port` | str | No default | Yes | Unique port number (e.g., "0", "1") | RPC port between pooling scheduler and worker processes. Each instance must use a unique port. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
-| `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
+| `backend` | str | mooncake | No | mooncake / memcache / yuanrong / nds | KV Pool storage backend. |
 | `consumer_is_to_put` | bool | false | No | true / false | Whether Decode node puts KV Cache into KV Pool. |
 | `consumer_is_to_load` | bool | false | No | true / false | Whether Decode node loads KV Cache from KV Pool. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Only supported on the Prefill node. |
