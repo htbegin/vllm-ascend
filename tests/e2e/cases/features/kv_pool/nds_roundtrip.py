@@ -41,9 +41,17 @@ def generate(model, tp, pp, directory, mode):
                 "load_async": mode == "async",
             },
         }
-    llm = LLM(model=model, tensor_parallel_size=tp, pipeline_parallel_size=pp, enable_prefix_caching=True, **options)
-    prompt = "The first five prime numbers are 2, 3, 5, 7 and 11. " * 128 + "List the next five primes."
     sampling = SamplingParams(temperature=0, max_tokens=16)
+    llm = LLM(model=model, tensor_parallel_size=tp, pipeline_parallel_size=pp, enable_prefix_caching=True, **options)
+    try:
+        _verify_generation(llm, sampling, tp, pp, directory, mode)
+    finally:
+        # Signal workers before multiprocessing tries to join them at child exit.
+        llm.llm_engine.engine_core.shutdown()
+
+
+def _verify_generation(llm, sampling, tp, pp, directory, mode):
+    prompt = "The first five prime numbers are 2, 3, 5, 7 and 11. " * 128 + "List the next five primes."
     cold = llm.generate([prompt], sampling)[0]
     if mode == "baseline":
         (directory / "baseline.json").write_text(json.dumps(list(cold.outputs[0].token_ids)))
