@@ -2,7 +2,7 @@
 
 ## Feature Introduction
 
-KV Cache Pool (Ascend Store) is a cross-node KV Cache pooling storage feature provided by vLLM-Ascend. It writes KV Cache to external storage backends (Mooncake / Memcache / Yuanrong / NDS) via `AscendStoreConnector`, and works with the PD (Prefill/Decode) disaggregation architecture to share and reuse KV Cache across multiple vLLM instances, avoiding redundant recomputation of identical prefixes.
+KV Cache Pool (Ascend Store) is a cross-node KV Cache pooling storage feature provided by vLLM-Ascend. It writes KV Cache to external storage backends (Mooncake / Memcache / Yuanrong / NDS / libaio) via `AscendStoreConnector`, and works with the PD (Prefill/Decode) disaggregation architecture to share and reuse KV Cache across multiple vLLM instances, avoiding redundant recomputation of identical prefixes.
 
 Key benefits include: memory decoupling between Prefill and Decode nodes in PD disaggregation deployments with independent scaling; cross-request/cross-node KV reuse reducing redundant Prefill computation; SSD Offload support for extended KV capacity; and transfer QoS priority control.
 
@@ -18,6 +18,7 @@ Choose a storage backend for your workload.
 | Memcache backend | Based on MemFabric; choose it when A3 HCCS high-speed interconnect for lower transfer latency, or layer-by-layer KV transfer (`use_layerwise`), is needed. |
 | Yuanrong backend | Based on openyuanrong-datasystem (an openEuler open-source distributed foundation for integrated training and inference); choose it when multi-node deployment, Remote H2D transfer, or openEuler ecosystem integration is needed. |
 | NDS backend | Offload KV blocks directly between Ascend HBM and local NVMe storage on a single host using XDS. |
+| libaio backend | Compare NDS with local NVMe offload through host memory and batched device copies. |
 
 ### Constraints and Limitations
 
@@ -1591,6 +1592,46 @@ Each HBM address and length must be a multiple of 512 bytes. The backend writes 
 
 Use a trusted, dedicated directory for each model revision, dtype and parallel layout. The normal read path skips metadata verification. Monitor free space and remove stale files while workers are stopped. NDS does not evict files automatically.
 
+## Scenario 5: libaio baseline for colocated prefill and decode
+
+Use the Scenario 4 configuration with `"backend": "libaio"`. Both backends use the same lookup RPC, direct I/O, KV file format, metadata checks and atomic publication. The libaio backend requires neither XDS nor the NDS driver. It uses `io_submit` and `io_getevents` with 4 KiB aligned host buffers, following the XDS `nds_perf` benchmark in `perf_test/bench.c`. Synchronous `aclrtMemcpyBatch` calls gather KV vectors from HBM before writes and scatter completed reads back to HBM. Each transfer thread runs the native queue with the Python GIL released.
+
+Install the libaio development package (`libaio-dev` or `libaio-devel`) and a C++17 compiler. Source the CANN environment on each worker host and ensure its runtime provides `aclrtMemcpyBatch`. From the repository root, build the optional extension and check synchronous and asynchronous loads with a model available locally.
+
+```bash
+CPLUS_INCLUDE_PATH="$ASCEND_HOME_PATH/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}" \
+LIBRARY_PATH="$ASCEND_HOME_PATH/lib64${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+python -m pip install ./csrc/ascend_store_libaio
+python tests/e2e/cases/features/kv_pool/nds_roundtrip.py \
+    --backend libaio --model "$MODEL" --storage-dir "$NVME_DIR" --tp 4
+```
+
+The libaio backend accepts the same `nds_*` file and queue options. Only NDS uses `nds_use_registered_mem`. Keep `use_layerwise` disabled.
+
+| Additional option | Default | Meaning |
+| --- | --- | --- |
+| `libaio_host_buffer_mib` | 64 | Positive integer MiB of pre-touched host memory per submitting thread, per rank. |
+| `libaio_copy_batch` | 64 | Maximum number of KV vectors per ACL call, from 1 to 1024. |
+
+Each outstanding file needs one host slot sized for the largest padded KV block in the batch. Allocate at least `nds_io_depth` times that size per thread to match NDS queue depth. A smaller buffer reduces effective depth. A block larger than the entire buffer fails the transfer. Account for both send and receive threads across all ranks.
+
+### Compare request latency
+
+Set `MODEL` to a model path and `NVME_DIR` to an existing writable directory on the target NVMe filesystem. Run each backend in a separate process on the same idle host with identical scheduler and model settings. The benchmark creates a fresh temporary directory per run and removes it after shutdown. Allow space for all trial files.
+
+```bash
+for backend in none libaio nds; do
+    python tests/e2e/nightly/scripts/bench_ascend_store.py \
+        --backend "$backend" --model "$MODEL" --storage-dir "$NVME_DIR" --tp 4 \
+        --concurrency 1 4 8 --iterations 10 --prefix-tokens 2048 --suffix-tokens 512 \
+        --output-tokens 64 --io-depth 8 --completion-batch 1 --host-buffer-mib 256
+done
+```
+
+Each trial submits a burst of distinct prompts, clears the local prefix cache and repeats the prefixes with fresh suffixes. The cold burst exercises writes. The reuse burst exercises reads and additional writes. The `none` control recomputes both bursts without a connector. The first pair at each concurrency is excluded. Asynchronous loading is enabled by default. Repeat with `--no-load-async` to measure synchronous loading.
+
+Each JSON record reports milliseconds per request as mean, p50, p95 and p99. TTFT includes queueing up to the first token. TPOT divides elapsed engine time from first to last token by the number of intervening token intervals. Compare cached token counts between libaio and NDS before attributing a difference to transport. Smaller hits mean more prefill computation. Increasing concurrency can delay queued reads and make transfers overlap active decoding. These bursts measure offline request latency, without network time or a steady arrival rate.
+
 ## Reference
 
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
@@ -1600,7 +1641,7 @@ Use a trusted, dedicated directory for each model revision, dtype and parallel l
 | `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeekV4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
 | `lookup_rpc_port` | str | No default | Yes | Unique port number (e.g., "0", "1") | RPC port between pooling scheduler and worker processes. Each instance must use a unique port. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
-| `backend` | str | mooncake | No | mooncake / memcache / yuanrong / nds | KV Pool storage backend. |
+| `backend` | str | mooncake | No | mooncake / memcache / yuanrong / nds / libaio | KV Pool storage backend. |
 | `consumer_is_to_put` | bool | false | No | true / false | Whether Decode node puts KV Cache into KV Pool. |
 | `consumer_is_to_load` | bool | false | No | true / false | Whether Decode node loads KV Cache from KV Pool. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Only supported on the Prefill node. |
