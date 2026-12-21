@@ -168,7 +168,7 @@ class TestLayerwiseProtocolRegistry(unittest.TestCase):
                 self.assertIsNotNone(get_layerwise_protocol(backend_name))
 
     def test_get_layerwise_protocol_returns_none_without_protocol(self):
-        for backend_name in ("yuanrong", "nds", "nonexistent"):
+        for backend_name in ("yuanrong", "nds", "libaio", "nonexistent"):
             with self.subTest(backend=backend_name):
                 self.assertIsNone(get_layerwise_protocol(backend_name))
 

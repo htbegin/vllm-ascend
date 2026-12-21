@@ -23,7 +23,7 @@ import tempfile
 from pathlib import Path
 
 
-def generate(model, tp, pp, directory, mode):
+def generate(model, tp, pp, directory, mode, backend="nds"):
     # Initialize vLLM in a fresh process so each run releases all worker HBM.
     from vllm import LLM, SamplingParams
 
@@ -33,7 +33,7 @@ def generate(model, tp, pp, directory, mode):
             "kv_connector": "AscendStoreConnector",
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
-                "backend": "nds",
+                "backend": backend,
                 "lookup_rpc_port": "0",
                 "nds_storage_dir": str(directory / mode),
                 "nds_verify_tail_on_get": True,
@@ -76,6 +76,7 @@ def _verify_generation(llm, sampling, tp, pp, directory, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("nds", "libaio"), default="nds")
     parser.add_argument("--model", required=True)
     parser.add_argument("--storage-dir", required=True)
     parser.add_argument("--tp", type=int, default=1)
@@ -84,7 +85,7 @@ def main():
     ctx = multiprocessing.get_context("spawn")
     with tempfile.TemporaryDirectory(dir=args.storage_dir) as tmp:
         for mode in ("baseline", "sync", "async"):
-            child = ctx.Process(target=generate, args=(args.model, args.tp, args.pp, Path(tmp), mode))
+            child = ctx.Process(target=generate, args=(args.model, args.tp, args.pp, Path(tmp), mode, args.backend))
             child.start()
             child.join()
             if child.exitcode:
