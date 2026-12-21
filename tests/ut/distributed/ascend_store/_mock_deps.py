@@ -41,6 +41,7 @@ from prometheus_client import Counter, Gauge, Histogram
 if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
     _torch = types.ModuleType("torch")
     _torch.Tensor = MagicMock  # type: ignore[attr-defined]
+    _torch.nn = MagicMock()  # type: ignore[attr-defined]
     _torch.bool = "bool"  # type: ignore[attr-defined]
     _torch.float16 = "float16"  # type: ignore[attr-defined]
     _torch.float32 = "float32"  # type: ignore[attr-defined]
@@ -482,6 +483,12 @@ sys.modules["vllm_ascend.distributed.utils"] = _distributed_utils
 # Only mock it when vllm is absent; otherwise keep the real module so the
 # mock does not leak into other UTs collected in the same process.
 if _MOCK_VLLM_DEPS:
+    sys.modules.setdefault("vllm_ascend._build_info", types.ModuleType("vllm_ascend._build_info"))
+    # Skip the proposer imports in spec_decode.__init__ on CPU-only hosts.
+    sys.modules["vllm_ascend.spec_decode"] = _make_pkg(
+        "vllm_ascend.spec_decode", os.path.join(_vllm_ascend_real_path, "spec_decode")
+    )
+    sys.modules["vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils"] = MagicMock()
     _ascend_parallel_state = _make_pkg("vllm_ascend.distributed.parallel_state")
     _ascend_parallel_state.get_global_rank = MagicMock(return_value=0)  # type: ignore[attr-defined]
     sys.modules["vllm_ascend.distributed.parallel_state"] = _ascend_parallel_state
