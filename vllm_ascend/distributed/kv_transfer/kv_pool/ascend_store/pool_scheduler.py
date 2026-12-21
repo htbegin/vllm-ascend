@@ -77,6 +77,8 @@ class KVPoolScheduler:
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         backend_name = str(extra_config.get("backend", "mooncake"))
         self.backend_name = backend_name.lower()
+        if self.backend_name == "nds" and self.use_layerwise:
+            raise ValueError("NDS requires use_layerwise=False")
         self.layerwise_protocol = get_layerwise_protocol(self.backend_name)
         self.layerwise_data_plane = get_layerwise_data_plane(self.layerwise_protocol)
         self.use_block_key_layerwise = self.use_layerwise and self.layerwise_data_plane == "block_key"
